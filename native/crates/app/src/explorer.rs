@@ -4,6 +4,8 @@
 mod files_filter;
 mod nesting;
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -56,11 +58,46 @@ pub struct FileTree {
     entries_cache: RefCell<HashMap<PathBuf, (EntriesKey, Arc<Vec<Entry>>)>>,
     /// The items of a folder on the disk by its settled mtime, for `compress`.
     children_cache: RefCell<HashMap<PathBuf, (SystemTime, Vec<Child>)>>,
+    /// Last focused row resolved via `rows_to` and the in-memory state it depended on, reused by
+    /// `focused_row_context` so repeated `key_context` calls per frame do no disk I/O.
+    focused_row_cache: RefCell<Option<CachedFocusedRow>>,
     /// The children of the folders under a root of another scheme, read through its file system provider on the
     /// host thread: `None` while the read runs (`fileService.resolve`).
     provider_children: RefCell<HashMap<PathBuf, Option<Result<Vec<Child>, String>>>>,
     /// The folders `provider_children` misses, for the workbench to read (`take_provider_reads`).
     provider_reads: RefCell<Vec<(PathBuf, files::Resource)>>,
+    #[cfg(test)]
+    disk_reads: Cell<usize>,
+    #[cfg(test)]
+    read_dirs: Cell<usize>,
+}
+
+/// The focused row's tree-context fields needed by `explorer_context`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusedRowContext {
+    pub is_dir: bool,
+    pub has_nests: bool,
+    pub expanded: bool,
+    pub has_child: bool,
+    pub has_parent: bool,
+    pub navigation: Option<Navigation>,
+}
+
+#[derive(PartialEq)]
+struct RowsCacheKey {
+    new_item: Option<NewItem>,
+    screen_reader_optimized: bool,
+    compact_folders: bool,
+    shows_roots: bool,
+    roots: Vec<PathBuf>,
+    sorter: FileSorter,
+    root_settings: Vec<[Value; 5]>,
+}
+
+struct CachedFocusedRow {
+    focused: PathBuf,
+    key: RowsCacheKey,
+    row: Option<(Row, bool)>,
 }
 
 #[derive(PartialEq)]
@@ -193,8 +230,107 @@ impl FileTree {
             screen_reader_optimized: false,
             entries_cache: RefCell::default(),
             children_cache: RefCell::default(),
+            focused_row_cache: RefCell::default(),
             provider_children: RefCell::default(),
             provider_reads: RefCell::default(),
+            #[cfg(test)]
+            disk_reads: Cell::new(0),
+            #[cfg(test)]
+            read_dirs: Cell::new(0),
+        }
+    }
+
+    /// Clears the cached focused row so the next `focused_row_context` reads the updated tree.
+    pub fn invalidate_rows(&self) {
+        *self.focused_row_cache.borrow_mut() = None;
+    }
+
+    /// Clears all cached listings and the focused-row cache so the next read queries the disk and providers again.
+    pub fn refresh(&self) {
+        self.invalidate_rows();
+        self.entries_cache.borrow_mut().clear();
+        self.children_cache.borrow_mut().clear();
+        self.provider_children.borrow_mut().clear();
+    }
+
+    /// The focused row's tree-context fields (`explorer_context`), cached from `rows_to(focused)` so repeated
+    /// `key_context` calls per frame do no disk I/O (`files::resolve`, `metadata`, or `read_dir`).
+    pub fn focused_row_context(&self) -> Option<FocusedRowContext> {
+        let focused = self.focused.as_ref()?;
+        let key = self.rows_cache_key();
+        let hit = self.focused_row_cache.borrow().as_ref().is_some_and(|cached| cached.focused == *focused && cached.key == key);
+        if !hit {
+            let rows = self.rows_to(focused);
+            let row = rows.iter().position(|row| row.path == *focused).map(|index| {
+                let has_child = rows.get(index + 1).is_some_and(|child| child.depth > rows[index].depth);
+                (rows[index].clone(), has_child)
+            });
+            *self.focused_row_cache.borrow_mut() = Some(CachedFocusedRow { focused: focused.clone(), key, row });
+        }
+        let cache = self.focused_row_cache.borrow();
+        let (row, has_child) = cache.as_ref()?.row.as_ref()?;
+        Some(FocusedRowContext {
+            is_dir: row.is_dir,
+            has_nests: row.has_nests,
+            expanded: row.expanded,
+            has_child: *has_child,
+            has_parent: row.depth > 1,
+            navigation: self.navigation(row),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_reads(&self) -> usize {
+        self.disk_reads.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_dirs(&self) -> usize {
+        self.read_dirs.get()
+    }
+
+    fn record_disk_read(&self) {
+        #[cfg(test)]
+        self.disk_reads.set(self.disk_reads.get() + 1);
+    }
+
+    fn record_read_dir(&self) {
+        #[cfg(test)]
+        {
+            self.disk_reads.set(self.disk_reads.get() + 1);
+            self.read_dirs.set(self.read_dirs.get() + 1);
+        }
+    }
+
+    fn rows_cache_key(&self) -> RowsCacheKey {
+        let compact_folders = self.compact_folders();
+        let sorter = self.file_sorter();
+        let settings = self.settings.lock().unwrap();
+        let roots = self.workspace.folders.iter().map(|folder| folder.fs_path().to_path_buf()).collect();
+        let root_settings = self
+            .workspace
+            .folders
+            .iter()
+            .map(|folder| {
+                let overrides = Overrides { resource: Some(folder.fs_path()), ..Overrides::default() };
+                [
+                    "files.exclude",
+                    "explorer.excludeGitIgnore",
+                    "explorer.fileNesting.enabled",
+                    "explorer.fileNesting.patterns",
+                    "explorer.fileNesting.expand",
+                ]
+                .map(|key| settings.get_value(Some(key), &overrides).unwrap_or(Value::Null))
+            })
+            .collect();
+        RowsCacheKey {
+            new_item: self.new_item.clone(),
+            screen_reader_optimized: self.screen_reader_optimized,
+            compact_folders,
+            shows_roots: self.shows_roots(),
+            roots,
+            sorter,
+            root_settings,
         }
     }
 
@@ -226,6 +362,7 @@ impl FileTree {
             ids.iter().filter_map(|id| crate::editor_history::file_path(id.as_str()?.split("::").nth(1)?)).collect()
         };
         self.expanded = paths("expanded").into_iter().collect();
+        self.invalidate_rows();
         let shown: HashSet<PathBuf> = self.rows().into_iter().map(|row| row.path).collect();
         self.focused = paths("focus").into_iter().find(|path| shown.contains(path));
         self.selected = paths("selection").into_iter().filter(|path| shown.contains(path)).collect();
@@ -247,6 +384,7 @@ impl FileTree {
         if self.shows_roots() && path != root {
             self.expanded.insert(root);
         }
+        self.invalidate_rows();
         // A folder inside a compact row selects the row, as the compressed tree maps each of its elements to the row.
         let row = self.rows().into_iter().find(|row| row.compressed.iter().any(|(folder, _)| folder == path)).map(|row| row.path);
         self.set_selection(row.as_deref().unwrap_or(path));
@@ -276,6 +414,7 @@ impl FileTree {
             self.set_expanded(&path, false);
         }
         self.expanded.clear();
+        self.invalidate_rows();
     }
 
     /// abstractTree.ts `collapse(element, recursive)`: the folder and every folder or nest under it.
@@ -297,6 +436,7 @@ impl FileTree {
                 self.collapsed_nests.remove(&root);
                 self.expanded.insert(root);
             }
+            self.invalidate_rows();
         }
     }
 
@@ -336,6 +476,7 @@ impl FileTree {
             set.retain(|path| !path.starts_with(old));
             set.extend(moved_paths);
         }
+        self.invalidate_rows();
     }
 
     /// A right click: listWidget.ts `onViewPointer` focuses the row, or clears focus and selection outside the
@@ -438,6 +579,7 @@ impl FileTree {
                 _ => None,
             };
         };
+        self.record_disk_read();
         files::resolve(&mut files::disk::Disk, &files::Resource::file(local.to_string_lossy())).err().map(|error| error.message)
     }
 
@@ -483,7 +625,10 @@ impl FileTree {
     /// Whether an item is a folder: as its provider last listed it, else on the disk.
     pub fn is_folder(&self, path: &Path) -> bool {
         match self.provider_resource(path) {
-            None => path.is_dir(),
+            None => {
+                self.record_disk_read();
+                path.is_dir()
+            }
             Some(_) => self.is_root(path) || self.provider_listed(path).is_some_and(|is_dir| is_dir),
         }
     }
@@ -515,17 +660,19 @@ impl FileTree {
             entries.into_iter().map(to_child).collect()
         });
         self.provider_children.borrow_mut().insert(folder, Some(children));
+        self.invalidate_rows();
     }
 
     /// Refresh Explorer and a provider's change events: the provider folders are read again when the rows next
     /// want them.
     pub fn forget_provider_children(&self) {
         self.provider_children.borrow_mut().clear();
+        self.invalidate_rows();
     }
 
     /// The items of `folder` in no order, excluded names too: from the disk, or as its provider last read them.
     fn children(&self, folder: &Path) -> Vec<Child> {
-        let Some(resource) = self.provider_resource(folder) else { return read_children(folder) };
+        let Some(resource) = self.provider_resource(folder) else { return self.read_local_children(folder) };
         match self.provider_children.borrow_mut().entry(folder.to_path_buf()) {
             std::collections::hash_map::Entry::Occupied(read) => read.get().clone().and_then(Result::ok).unwrap_or_default(),
             std::collections::hash_map::Entry::Vacant(missing) => {
@@ -569,11 +716,13 @@ impl FileTree {
                 self.expanded.insert(path.to_path_buf());
                 self.collapsed_nests.remove(path);
                 self.expand_single_child_folders(path);
+                self.invalidate_rows();
                 self.select_compact_rows();
             }
             false => {
                 self.expanded.remove(path);
                 self.collapsed_nests.insert(path.to_path_buf());
+                self.invalidate_rows();
             }
         }
     }
@@ -626,6 +775,7 @@ impl FileTree {
         self.expanded = expanded_before.clone();
         self.expanded.extend(marked.iter().filter(|path| path.is_dir()).cloned());
         self.filter = Some(Filter { marked, start_state, expanded_before });
+        self.invalidate_rows();
     }
 
     /// `endFilterSession`: every item shows again, with the view state of the session's start; returns its scroll top.
@@ -752,6 +902,7 @@ impl FileTree {
         if self.provider_resource(folder).is_some() {
             return Arc::new(self.read_entries(folder, sorter, &self.filter_key(folder)));
         }
+        self.record_disk_read();
         let settled = settled_mtime(folder);
         let cacheable = sorter.order != "modified" && self.new_item.as_ref().is_none_or(|item| item.parent != folder);
         let filter = self.filter_key(folder);
@@ -771,16 +922,26 @@ impl FileTree {
     /// `children`, read from the disk again only when the folder's settled mtime changes, as `entries` is. The
     /// items' mtimes may be stale, so only for their names and kinds.
     fn compress_children(&self, folder: &Path) -> Vec<Child> {
-        let mtime = settled_mtime(folder).filter(|_| self.provider_resource(folder).is_none());
+        let mtime = if self.provider_resource(folder).is_none() {
+            self.record_disk_read();
+            settled_mtime(folder)
+        } else {
+            None
+        };
         let Some(mtime) = mtime else { return self.children(folder) };
         if let Some((cached, children)) = self.children_cache.borrow().get(folder)
             && *cached == mtime
         {
             return children.clone();
         }
-        let children = read_children(folder);
+        let children = self.read_local_children(folder);
         self.children_cache.borrow_mut().insert(folder.to_path_buf(), (mtime, children.clone()));
         children
+    }
+
+    fn read_local_children(&self, folder: &Path) -> Vec<Child> {
+        self.record_read_dir();
+        read_children(folder)
     }
 
     fn read_entries(&self, folder: &Path, sorter: FileSorter, filter: &FilterKey) -> Vec<Entry> {
@@ -1591,6 +1752,42 @@ mod tests {
         settings.lock().unwrap().update_value_derived("explorer.fileNesting.enabled", Some(&json!(true))).unwrap();
         assert_eq!(sorted_with("default", false), ["b", "x", "0.md", "a.ts", "a.js", "c.md", "z.css"]);
         assert_eq!(sorted_with("foldersNestsFiles", false), ["b", "x", "a.ts", "a.js", "0.md", "c.md", "z.css"], "a.ts nests a.js and comes before the files without nests");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn focused_row_context_reuses_cache_and_invalidates_on_state_changes() {
+        let root = std::env::temp_dir().join(format!("explorer-focused-row-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/file.txt"), "hi").unwrap();
+        let user = root.with_extension("user");
+        let _ = std::fs::remove_dir_all(&user);
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Arc::new(Mutex::new(Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None)));
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings.clone());
+        tree.toggle(&root.join("a"));
+        tree.set_selection(&root.join("a/b/c"));
+
+        let first = tree.focused_row_context().unwrap();
+        assert_eq!((first.is_dir, first.expanded, first.has_child, first.has_parent), (true, true, true, false));
+        assert!(first.navigation.is_some());
+
+        let reads_before = tree.disk_reads();
+        let second = tree.focused_row_context().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(tree.disk_reads(), reads_before, "repeated focused_row_context calls do zero disk reads");
+
+        tree.toggle(&root.join("a/b/c"));
+        let collapsed = tree.focused_row_context().unwrap();
+        assert_eq!((collapsed.expanded, collapsed.has_child), (false, false), "toggle invalidates cached focused row");
+
+        settings.lock().unwrap().update_value_derived("explorer.compactFolders", Some(&json!(false))).unwrap();
+        tree.set_selection(&root.join("a"));
+        let uncompacted = tree.focused_row_context().unwrap();
+        assert!(uncompacted.navigation.is_none(), "settings change invalidates cached focused row");
+
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(user).unwrap();
     }

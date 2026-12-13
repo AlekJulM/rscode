@@ -165,7 +165,7 @@ impl Workbench {
                 return Outcome::done();
             }
             if let Some(tree) = &workbench.folder {
-                tree.forget_provider_children();
+                tree.refresh();
             }
             workbench.side_bar_view = SideBarView::Explorer;
             cx.notify();
@@ -360,23 +360,21 @@ impl Workbench {
         context.insert("listSupportsMultiselect".into(), json!(true));
         context.insert("listHasSelectionOrFocus".into(), json!(tree.focused.is_some() || !tree.selected.is_empty()));
         context.insert("listDoubleSelection".into(), json!(tree.selected.len() == 2));
-        // Every `key_context` reads these keys, a few per frame: only the rows on the way to the focused one are listed.
-        let rows = tree.focused.as_ref().map(|focused| tree.rows_to(focused)).unwrap_or_default();
-        let focused_index = tree.focused.as_ref().and_then(|focused| rows.iter().position(|row| row.path == *focused));
-        if let Some(index) = focused_index {
-            let row = &rows[index];
+        // Every `key_context` reads these keys, a few per frame: reuse the cached focused row context so idle frames do no disk I/O.
+        let focused_row = tree.focused_row_context();
+        if let Some(row) = &focused_row {
             let collapsible = row.is_dir || row.has_nests;
             context.insert("treeElementCanCollapse".into(), json!(collapsible && row.expanded));
             context.insert("treeElementCanExpand".into(), json!(collapsible && !row.expanded));
-            context.insert("treeElementHasChild".into(), json!(rows.get(index + 1).is_some_and(|child| child.depth > row.depth)));
-            context.insert("treeElementHasParent".into(), json!(row.depth > 1));
+            context.insert("treeElementHasChild".into(), json!(row.has_child));
+            context.insert("treeElementHasParent".into(), json!(row.has_parent));
         }
         // Without a focused row the keys describe the last workspace folder, a root.
         // A workspace without folders has no root to describe.
         let Some(stat) = tree.focused.clone().or_else(|| tree.workspace.folders.last().map(|folder| folder.fs_path().to_path_buf())) else { return };
         let is_root = tree.focused.is_none() || tree.is_root(&stat);
         context.insert("explorerResourceIsRoot".into(), json!(is_root));
-        context.insert("explorerResourceIsFolder".into(), json!(is_root || tree.is_folder(&stat)));
+        context.insert("explorerResourceIsFolder".into(), json!(is_root || focused_row.as_ref().map_or_else(|| tree.is_folder(&stat), |row| row.is_dir)));
         // explorerView.ts `setContextKeys`: the ids of the editors that can open the focused resource.
         // As `file`: Open With of a focused item opens its `file` side (`resource_for_command`), so the ids match its picker.
         if let Some(focused) = &tree.focused {
@@ -391,7 +389,7 @@ impl Workbench {
         context.insert("explorerResourceMoveableToTrash".into(), json!(tree.focused.is_some() && tree.is_local(&stat) && self.setting("files.enableTrash") == json!(true)));
         context.insert("explorerResourceCut".into(), json!(tree.cut && !tree.clipboard.is_empty()));
         context.insert("fileCopied".into(), json!(tree.file_copied));
-        let navigation = focused_index.and_then(|index| tree.navigation(&rows[index]));
+        let navigation = focused_row.and_then(|row| row.navigation);
         context.insert("explorerViewletCompressedFocus".into(), json!(navigation.is_some()));
         self.explorer_find_context(context);
         if let Some(navigation) = navigation {
@@ -798,6 +796,7 @@ impl Workbench {
                 tree.move_item(&files::disk::fs_path(new), &files::disk::fs_path(old));
             }
         }
+        tree.invalidate_rows();
     }
 
     /// `explorerService.select(resource, true)`: revealed, selected and focused.
@@ -1553,7 +1552,7 @@ async fn apply_bulk_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindow
         .update(cx, |workbench, cx| {
             workbench.follow_explorer_moves(&undo);
             if let Some(tree) = &workbench.folder {
-                tree.forget_provider_children();
+                tree.refresh();
             }
             let group = undo.group;
             let element = UndoElement::File(undo);
