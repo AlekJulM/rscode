@@ -339,8 +339,8 @@ impl Workbench {
     fn sync_diff_scroll(&mut self, input: &mut DiffInput) {
         let Some(orig_id) = input.original_editor.as_ref().map(|editor| editor.model_id) else { return };
         let Some(mod_id) = self.editors.diff_modified(input).map(|editor| editor.model_id) else { return };
-        let orig_vp = if input.original_focused { self.editors.viewport } else { self.code_editor_viewport(orig_id) };
-        let mod_vp = if !input.original_focused { self.editors.viewport } else { self.code_editor_viewport(mod_id) };
+        let orig_vp = self.code_editor_viewport(orig_id);
+        let mod_vp = self.code_editor_viewport(mod_id);
         let (Some(original), Some(modified)) = (input.original_editor.as_mut(), self.editors.diff_modified_mut(&mut input.modified_editor, &input.modified)) else { return };
         let [synced_orig, synced_mod] = input.synced_scroll;
         let (orig_top, mod_top) = sync_diff_axis(original.scroll.top, modified.scroll.top, synced_orig.top, synced_mod.top, input.original_focused);

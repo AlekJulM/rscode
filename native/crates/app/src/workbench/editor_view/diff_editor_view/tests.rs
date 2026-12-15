@@ -680,14 +680,22 @@ fn side_by_side_diff_horizontal_scroll_does_not_snap_back_on_shorter_original(cx
     assert_eq!(orig_scroll.left, 0., "short original side stays clamped at 0");
     assert_eq!(mod_scroll.left, 200., "modified side must not snap back to 0");
 
-    // Scrolling the original side vertically syncs `top` to modified without resetting modified's `left`.
+    // Scrolling the unfocused original side inside `with_code_editor` (as wheel events do) must sync `top`
+    // using each side's own viewport without clamping or resetting modified's `left`.
     workbench.update(cx, |workbench, cx| {
-        let tab_id = workbench.editors.active_tab().unwrap().model_id;
-        let orig_id = workbench.editors.diffs[&tab_id].original_editor.as_ref().unwrap().model_id;
-        let orig_vp = workbench.code_editor_viewport(orig_id);
-        let original = workbench.editors.diffs.get_mut(&tab_id).unwrap().original_editor.as_mut().unwrap();
-        assert!(original.set_scroll(100., original.scroll.left, orig_vp));
-        workbench.editor_scrolled(cx);
+        let diff = workbench.editors.active_diff().unwrap();
+        let orig_id = diff.original_editor.as_ref().unwrap().model_id;
+        let mod_id = diff.modified_editor.as_ref().unwrap().model_id;
+        let expected_mod_vp = workbench.code_editor_viewport(mod_id);
+        let expected_orig_vp = workbench.code_editor_viewport(orig_id);
+        workbench.with_code_editor(orig_id, |workbench| {
+            assert_eq!(workbench.code_editor_viewport(orig_id), expected_orig_vp);
+            assert_eq!(workbench.code_editor_viewport(mod_id), expected_mod_vp);
+            let orig_vp = workbench.editors.viewport;
+            let original = workbench.editors.active_mut().unwrap();
+            assert!(original.set_scroll(100., original.scroll.left, orig_vp));
+            workbench.editor_scrolled(cx);
+        });
     });
     for _ in 0..2 {
         cx.update(|window, _| window.refresh());
