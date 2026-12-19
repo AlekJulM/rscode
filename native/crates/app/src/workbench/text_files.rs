@@ -100,6 +100,10 @@ pub(super) struct TextFiles {
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
+    /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
+    /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
+    provider_reload_generations: HashMap<(String, PathBuf), u64>,
+    next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
 }
@@ -901,6 +905,7 @@ impl Workbench {
         self.text_files.stats.retain(|key, _| models.contains(key));
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
+        self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_file();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
@@ -1073,12 +1078,18 @@ impl Workbench {
         if model.is_dirty() {
             return;
         }
-        let scheme = scheme.to_owned();
+        let key = (scheme.to_owned(), path);
+        self.text_files.next_provider_reload = self.text_files.next_provider_reload.wrapping_add(1);
+        let generation = self.text_files.next_provider_reload;
+        self.text_files.provider_reload_generations.insert(key.clone(), generation);
         let read = self.host.call("workbench", "resolveTextContent", vec![uri.clone()]);
         cx.spawn(async move |workbench, cx| {
             let Ok(Ok(content)) = read.await else { return };
             let _ = workbench.update(cx, |workbench, cx| {
-                let Some(model) = workbench.editors.model(&scheme, &path) else { return };
+                if workbench.text_files.provider_reload_generations.get(&key) != Some(&generation) {
+                    return;
+                }
+                let Some(model) = workbench.editors.model(&key.0, &key.1) else { return };
                 if model.is_dirty() {
                     return;
                 }
@@ -1090,7 +1101,7 @@ impl Workbench {
                     }
                     _ => return,
                 };
-                workbench.update_model(&scheme, &path, &text, true, cx);
+                workbench.update_model(&key.0, &key.1, &text, true, cx);
                 cx.notify();
             });
         })
